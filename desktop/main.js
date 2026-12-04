@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, session, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, session, shell, powerSaveBlocker } = require('electron');
 const path = require('path');
 
 let win = null;
@@ -8,6 +8,19 @@ let tray = null;
 let quitting = false;
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36';
+
+// --- Background farming hardening ---
+// Games (CS2) and anti-cheat drivers (FACEIT AC) steal the GPU and can reset the
+// D3D device, which freezes hardware video decoding in background windows —
+// the stream stalls silently and drop time stops counting. Software rendering
+// avoids the GPU/D3D conflict entirely, and the switches below stop Chromium
+// from throttling/freezing timers and video in hidden windows.
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,IntensiveWakeUpThrottling');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 async function kickCookies() {
   try {
@@ -68,7 +81,9 @@ function createUI() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      // Keep live checks / channel switching running when minimized to tray.
+      backgroundThrottling: false
     }
   });
   win.loadFile(path.join(__dirname, 'index.html'));
@@ -97,24 +112,124 @@ const MUTE_JS = `(function(){
   }, 2000);
 })();`;
 
+// Some players pause when they think the page is hidden. The player window is
+// technically visible (0 opacity), but force the flags anyway.
+const VIS_JS = `(function(){
+  try {
+    Object.defineProperty(document,'hidden',{get:function(){return false},configurable:true});
+    Object.defineProperty(document,'visibilityState',{get:function(){return 'visible'},configurable:true});
+    Object.defineProperty(document,'webkitHidden',{get:function(){return false},configurable:true});
+    document.hasFocus = function(){ return true; };
+  } catch(e) {}
+})();`;
+
+let playerUrl = '';
+let psb = null;
+let watchdog = null;
+let pw = { noVideoSince: 0, lastT: -1, lastMoveAt: 0 };
+
+function playerAlive() { return !!playerWin && !playerWin.isDestroyed(); }
+
+function keepAwake(on) {
+  if (on) {
+    if (psb === null) { try { psb = powerSaveBlocker.start('prevent-app-suspension'); } catch (e) { psb = null; } }
+  } else if (psb !== null) {
+    try { powerSaveBlocker.stop(psb); } catch (e) {}
+    psb = null;
+  }
+}
+
+// Every 15 s: make sure a video exists, is playing and its currentTime moves.
+// If it does not (GPU starvation from CS2, anti-cheat interference, network
+// hiccup), reload the stream — a silent stall otherwise means zero drops.
+function startWatchdog() {
+  if (watchdog) return;
+  watchdog = setInterval(async () => {
+    if (!playerUrl) return;
+    if (!playerAlive()) { openPlayer(playerUrl); return; }
+    let st = null;
+    try {
+      st = await playerWin.webContents.executeJavaScript(`(function(){
+        var v = document.querySelector('video');
+        if (!v) return {none:true};
+        return {t:v.currentTime||0, paused:!!v.paused, err:(v.error&&v.error.code)||0};
+      })();`);
+    } catch (e) { st = null; }
+    const now = Date.now();
+    if (!st || st.none || st.err) {
+      if (!pw.noVideoSince) pw.noVideoSince = now;
+      if (now - pw.noVideoSince > 45000) recoverPlayer('no video');
+      return;
+    }
+    pw.noVideoSince = 0;
+    if (pw.lastT < 0) { pw.lastT = st.t; pw.lastMoveAt = now; }
+    else if (st.t > pw.lastT + 0.05) { pw.lastT = st.t; pw.lastMoveAt = now; }
+    if (st.paused) {
+      try {
+        await playerWin.webContents.executeJavaScript(
+          "(function(){var v=document.querySelector('video');if(v){try{v.muted=true;v.volume=0}catch(e){}v.play().catch(function(){})}})();"
+        );
+      } catch (e) {}
+    }
+    if (now - pw.lastMoveAt > 90000) recoverPlayer('video frozen');
+  }, 15000);
+}
+
+function recoverPlayer(reason) {
+  console.log('PLAYER RECOVER:', reason);
+  pw = { noVideoSince: 0, lastT: -1, lastMoveAt: Date.now() };
+  if (!playerUrl) return;
+  if (!playerAlive()) { openPlayer(playerUrl); return; }
+  try {
+    playerWin.webContents.executeJavaScript(
+      "try { sessionStorage.setItem('stream_quality','160'); } catch(e) {}"
+    ).catch(() => {});
+    playerWin.loadURL(playerUrl);
+  } catch (e) {}
+}
+
 function openPlayer(url) {
-  if (playerWin && !playerWin.isDestroyed()) {
+  url = String(url || '');
+  if (!url) return;
+  playerUrl = url;
+  pw = { noVideoSince: 0, lastT: -1, lastMoveAt: Date.now() };
+  keepAwake(true);
+  startWatchdog();
+  if (playerAlive()) {
     playerWin.loadURL(url);
     return;
   }
   playerWin = new BrowserWindow({
-    width: 420,
-    height: 240,
+    width: 480,
+    height: 270,
     show: false,
+    frame: false,
     skipTaskbar: true,
+    focusable: false,
+    hasShadow: false,
+    resizable: false,
     webPreferences: {
       partition: 'persist:kick',
       backgroundThrottling: false
     }
   });
   playerWin.webContents.setAudioMuted(true);
+  // A hidden Chromium window reports visibilityState=hidden and pages pause
+  // video/drop tracking. A visible but fully transparent, click-through window
+  // keeps the page in the "foreground" state with zero visual footprint.
+  playerWin.once('ready-to-show', () => {
+    try {
+      playerWin.setOpacity(0);
+      playerWin.setIgnoreMouseEvents(true);
+      playerWin.showInactive();
+    } catch (e) {}
+  });
+  playerWin.webContents.on('dom-ready', () => {
+    playerWin.webContents.executeJavaScript(VIS_JS).catch(() => {});
+  });
   let first = true;
   playerWin.webContents.on('did-finish-load', () => {
+    playerWin.webContents.executeJavaScript(VIS_JS).catch(() => {});
     playerWin.webContents.executeJavaScript(MUTE_JS).catch(() => {});
     if (first) {
       first = false;
@@ -125,6 +240,12 @@ function openPlayer(url) {
       }).catch(() => {});
     }
   });
+  playerWin.webContents.on('did-fail-load', (e, code, desc, failedUrl, isMain) => {
+    if (!isMain || !playerUrl) return;
+    setTimeout(() => { if (playerAlive()) playerWin.loadURL(playerUrl); }, 5000);
+  });
+  playerWin.webContents.on('render-process-gone', () => recoverPlayer('renderer gone'));
+  playerWin.webContents.on('unresponsive', () => recoverPlayer('unresponsive'));
   playerWin.on('closed', () => { playerWin = null; });
   playerWin.loadURL(url);
 }
@@ -149,7 +270,10 @@ function createTray() {
 
 ipcMain.on('open-player', (e, url) => { openPlayer(String(url || '')); });
 ipcMain.on('close-player', () => {
-  if (playerWin && !playerWin.isDestroyed()) playerWin.destroy();
+  playerUrl = '';
+  if (watchdog) { clearInterval(watchdog); watchdog = null; }
+  keepAwake(false);
+  if (playerAlive()) playerWin.destroy();
   playerWin = null;
 });
 ipcMain.on('open-login', () => {

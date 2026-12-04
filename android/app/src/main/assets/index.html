@@ -214,7 +214,10 @@ function tick(){
   if(!running)return;
   if(dt>180)dt=0;
   var vis=document.visibilityState==='visible';
-  if(vis&&dt>0){
+  // Native "separate window" mode: the stream runs in the player window, so
+  // keep counting even when this window is minimized/hidden (e.g. while gaming).
+  var counting=NATIVE&&settings.mode==='popup';
+  if((vis||counting)&&dt>0){
     var slugs=activeSlugs(),i,s;
     for(i=0;i<slugs.length;i++){s=slugs[i];sessions[s]=(sessions[s]||0)+dt;totals[s]=(totals[s]||0)+dt}
   }

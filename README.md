@@ -18,6 +18,7 @@ One small tool, three forms:
 - **Smart switching** — no manual rotation timers: when a streamer goes offline (confirmed by two checks), the app moves to the next channel. With a drop category set (e.g. `GTA`), it also switches when the streamer changes games, and marks eligible channels with a **DROP** badge.
 - **Drop progress panel** (desktop app) — lists active campaigns, progress bars per reward, claim status, and a "add live streamers of this game" button that finds channels currently streaming the campaign's category.
 - **Hidden background player** (desktop) — the stream plays in an invisible window: muted, video hidden, forced 160p quality to save bandwidth and CPU. Minimize to tray and keep farming overnight with the monitor off.
+- **Game-safe** — keeps counting while you play heavy games (CS2) or run anti-cheat drivers (FACEIT AC): software rendering avoids GPU/D3D conflicts, window timers are never throttled, and a watchdog automatically reloads the stream if it ever freezes.
 - **Notifications** — the desktop app polls your drop progress every 10 minutes and notifies you when a reward reaches 100%. Progress is also shown in the tray tooltip.
 - **Login workflow** — one click opens Kick in a dedicated window; the session is remembered. Drop progress is then fetched from Kick's own API with your session.
 - **Persistence** — channels, watch times and settings survive restarts.
